@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -534,7 +535,7 @@ func connectSSH(homeDir, target string, command ...string) int {
 	if len(command) == 0 {
 		fmt.Fprintf(os.Stderr, "Connecting to %s...\n\n", target)
 	}
-	cmd := exec.Command("ssh", append([]string{target}, command...)...) //nolint:gosec // intentional user SSH connection
+	cmd := sshCommand(target, command...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
@@ -550,6 +551,110 @@ func connectSSH(homeDir, target string, command ...string) int {
 		return 1
 	}
 	return 0
+}
+
+// sshCommand builds the exec.Cmd for an interactive SSH session.
+//
+// Because sshx executes ssh directly instead of going through the user's
+// shell, terminal shell-integration wrappers for ssh (such as Ghostty's
+// ssh-env / ssh-terminfo integration) are bypassed. Replicating Ghostty's
+// wrapper here keeps TERM and terminfo consistent with plain `ssh` so
+// terminal keys like Backspace work on remote hosts.
+func sshCommand(target string, command ...string) *exec.Cmd {
+	return buildSSHCommand(os.Getenv, os.Environ, ghosttySupportsSSH, target, command...)
+}
+
+func buildSSHCommand(
+	getenv func(string) string,
+	environ func() []string,
+	supportsGhosttySSH func(bin string) bool,
+	target string,
+	command ...string,
+) *exec.Cmd {
+	sshArgs := make([]string, 0, 1+len(command))
+	sshArgs = append(sshArgs, target)
+	sshArgs = append(sshArgs, command...)
+
+	// Skip Ghostty's SSH wrapper under dumb terminals or terminal multiplexers,
+	// where TERM belongs to tmux/screen/zellij rather than Ghostty.
+	if getenv("TERM") != "dumb" && getenv("TMUX") == "" && getenv("STY") == "" && getenv("ZELLIJ") == "" {
+		sshEnv, sshTerminfo := ghosttySSHFeatures(getenv("GHOSTTY_SHELL_FEATURES"))
+		if sshEnv || sshTerminfo {
+			if bin := ghosttyBinary(getenv("GHOSTTY_BIN_DIR")); bin != "" && supportsGhosttySSH(bin) {
+				args := []string{"+ssh"}
+				if !sshEnv {
+					args = append(args, "--forward-env=false")
+				}
+				if !sshTerminfo {
+					args = append(args, "--terminfo=false")
+				}
+				args = append(args, "--")
+				args = append(args, sshArgs...)
+				return exec.Command(bin, args...) //nolint:gosec // Ghostty's own +ssh wrapper from GHOSTTY_BIN_DIR
+			}
+			// Fallback for older Ghostty releases without `+ssh`: mimic ssh-env
+			// by translating xterm-ghostty to xterm-256color.
+			if getenv("TERM") == "xterm-ghostty" {
+				cmd := exec.Command("ssh", sshArgs...) //nolint:gosec // intentional user SSH connection
+				cmd.Env = withEnvVar(environ(), "TERM", "xterm-256color")
+				return cmd
+			}
+		}
+	}
+
+	return exec.Command("ssh", sshArgs...) //nolint:gosec // intentional user SSH connection
+}
+
+func ghosttySSHFeatures(raw string) (sshEnv, sshTerminfo bool) {
+	for f := range strings.SplitSeq(raw, ",") {
+		switch strings.TrimSpace(f) {
+		case "ssh-env":
+			sshEnv = true
+		case "ssh-terminfo":
+			sshTerminfo = true
+		}
+	}
+	return sshEnv, sshTerminfo
+}
+
+func ghosttyBinary(binDir string) string {
+	if binDir == "" || !filepath.IsAbs(binDir) {
+		return ""
+	}
+	path, err := exec.LookPath(filepath.Join(binDir, "ghostty"))
+	if err != nil {
+		return ""
+	}
+	return path
+}
+
+func ghosttySupportsSSH(bin string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, bin, "+ssh", "--help") //nolint:gosec // probing Ghostty +ssh support
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	return cmd.Run() == nil
+}
+
+func withEnvVar(env []string, key, value string) []string {
+	prefix := key + "="
+	out := make([]string, 0, len(env)+1)
+	replaced := false
+	for _, entry := range env {
+		if strings.HasPrefix(entry, prefix) {
+			if !replaced {
+				out = append(out, prefix+value)
+				replaced = true
+			}
+			continue
+		}
+		out = append(out, entry)
+	}
+	if !replaced {
+		out = append(out, prefix+value)
+	}
+	return out
 }
 
 // rememberConnection notes when a configured host is connected to, so
