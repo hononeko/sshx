@@ -6,6 +6,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -282,5 +283,190 @@ func TestCompletionUsage(t *testing.T) {
 	}
 	if code := run([]string{"completion", "tcsh"}, t.TempDir()); code != 2 {
 		t.Errorf("completion for an unknown shell: exit %d, want 2", code)
+	}
+}
+
+func makeFakeGhostty(t *testing.T) (binDir, binPath string) {
+	t.Helper()
+	binDir = t.TempDir()
+	name := "ghostty"
+	if runtime.GOOS == "windows" {
+		name = "ghostty.exe"
+	}
+	binPath = filepath.Join(binDir, name)
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil { //nolint:gosec // test executable
+		t.Fatal(err)
+	}
+	return binDir, binPath
+}
+
+func TestBuildSSHCommand(t *testing.T) {
+	binDir, binPath := makeFakeGhostty(t)
+
+	mapEnv := func(m map[string]string) (func(string) string, func() []string) {
+		getenv := func(k string) string { return m[k] }
+		environ := func() []string {
+			out := make([]string, 0, len(m))
+			for k, v := range m {
+				out = append(out, k+"="+v)
+			}
+			return out
+		}
+		return getenv, environ
+	}
+
+	t.Run("plain ssh outside Ghostty", func(t *testing.T) {
+		getenv, environ := mapEnv(map[string]string{"TERM": "xterm-256color"})
+		cmd := buildSSHCommand(getenv, environ, func(string) bool { return true }, "myhost", "ls", "-la")
+		wantArgs := []string{"ssh", "myhost", "ls", "-la"}
+		if !slices.Equal(cmd.Args, wantArgs) {
+			t.Errorf("Args = %v, want %v", cmd.Args, wantArgs)
+		}
+		if cmd.Env != nil {
+			t.Errorf("Env = %v, want nil", cmd.Env)
+		}
+	})
+
+	t.Run("plain ssh when Ghostty ssh features are disabled", func(t *testing.T) {
+		getenv, environ := mapEnv(map[string]string{
+			"TERM":                   "xterm-ghostty",
+			"GHOSTTY_BIN_DIR":        binDir,
+			"GHOSTTY_SHELL_FEATURES": "cursor,sudo,title,no-ssh-env,no-ssh-terminfo",
+		})
+		cmd := buildSSHCommand(getenv, environ, func(string) bool { return true }, "myhost")
+		wantArgs := []string{"ssh", "myhost"}
+		if !slices.Equal(cmd.Args, wantArgs) {
+			t.Errorf("Args = %v, want %v", cmd.Args, wantArgs)
+		}
+		if cmd.Env != nil {
+			t.Errorf("Env = %v, want nil", cmd.Env)
+		}
+	})
+
+	t.Run("Ghostty +ssh with both ssh-env and ssh-terminfo", func(t *testing.T) {
+		getenv, environ := mapEnv(map[string]string{
+			"TERM":                   "xterm-ghostty",
+			"GHOSTTY_BIN_DIR":        binDir,
+			"GHOSTTY_SHELL_FEATURES": "cursor,sudo,title,ssh-env,ssh-terminfo",
+		})
+		cmd := buildSSHCommand(getenv, environ, func(string) bool { return true }, "myhost", "uptime")
+		wantArgs := []string{binPath, "+ssh", "--", "myhost", "uptime"}
+		if !slices.Equal(cmd.Args, wantArgs) {
+			t.Errorf("Args = %v, want %v", cmd.Args, wantArgs)
+		}
+	})
+
+	t.Run("Ghostty +ssh with only ssh-env", func(t *testing.T) {
+		getenv, environ := mapEnv(map[string]string{
+			"TERM":                   "xterm-ghostty",
+			"GHOSTTY_BIN_DIR":        binDir,
+			"GHOSTTY_SHELL_FEATURES": "cursor,ssh-env",
+		})
+		cmd := buildSSHCommand(getenv, environ, func(string) bool { return true }, "myhost")
+		wantArgs := []string{binPath, "+ssh", "--terminfo=false", "--", "myhost"}
+		if !slices.Equal(cmd.Args, wantArgs) {
+			t.Errorf("Args = %v, want %v", cmd.Args, wantArgs)
+		}
+	})
+
+	t.Run("Ghostty +ssh with only ssh-terminfo", func(t *testing.T) {
+		getenv, environ := mapEnv(map[string]string{
+			"TERM":                   "xterm-ghostty",
+			"GHOSTTY_BIN_DIR":        binDir,
+			"GHOSTTY_SHELL_FEATURES": "ssh-terminfo",
+		})
+		cmd := buildSSHCommand(getenv, environ, func(string) bool { return true }, "myhost")
+		wantArgs := []string{binPath, "+ssh", "--forward-env=false", "--", "myhost"}
+		if !slices.Equal(cmd.Args, wantArgs) {
+			t.Errorf("Args = %v, want %v", cmd.Args, wantArgs)
+		}
+	})
+
+	t.Run("fallback to TERM=xterm-256color when Ghostty lacks +ssh", func(t *testing.T) {
+		getenv, environ := mapEnv(map[string]string{
+			"TERM":                   "xterm-ghostty",
+			"GHOSTTY_BIN_DIR":        binDir,
+			"GHOSTTY_SHELL_FEATURES": "cursor,ssh-env,ssh-terminfo",
+		})
+		cmd := buildSSHCommand(getenv, environ, func(string) bool { return false }, "myhost")
+		wantArgs := []string{"ssh", "myhost"}
+		if !slices.Equal(cmd.Args, wantArgs) {
+			t.Errorf("Args = %v, want %v", cmd.Args, wantArgs)
+		}
+		if !slices.Contains(cmd.Env, "TERM=xterm-256color") {
+			t.Errorf("Env = %v, want TERM=xterm-256color", cmd.Env)
+		}
+		if slices.Contains(cmd.Env, "TERM=xterm-ghostty") {
+			t.Errorf("Env = %v, still contains TERM=xterm-ghostty", cmd.Env)
+		}
+	})
+
+	for _, mux := range []struct {
+		name string
+		env  map[string]string
+	}{
+		{"tmux", map[string]string{"TMUX": "/tmp/tmux-1000/default,123,0", "TERM": "tmux-256color"}},
+		{"screen", map[string]string{"STY": "1234.pts-0.host", "TERM": "screen-256color"}},
+		{"zellij", map[string]string{"ZELLIJ": "0", "TERM": "xterm-256color"}},
+		{"dumb", map[string]string{"TERM": "dumb"}},
+	} {
+		t.Run("skips Ghostty wrapper under "+mux.name, func(t *testing.T) {
+			env := map[string]string{
+				"GHOSTTY_BIN_DIR":        binDir,
+				"GHOSTTY_SHELL_FEATURES": "ssh-env,ssh-terminfo",
+			}
+			for k, v := range mux.env {
+				env[k] = v
+			}
+			getenv, environ := mapEnv(env)
+			cmd := buildSSHCommand(getenv, environ, func(string) bool { return true }, "myhost")
+			wantArgs := []string{"ssh", "myhost"}
+			if !slices.Equal(cmd.Args, wantArgs) {
+				t.Errorf("Args = %v, want %v", cmd.Args, wantArgs)
+			}
+			if cmd.Env != nil {
+				t.Errorf("Env = %v, want nil", cmd.Env)
+			}
+		})
+	}
+}
+
+func TestGhosttySupportsSSH(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script test is Unix-only")
+	}
+	dir := t.TempDir()
+	okBin := filepath.Join(dir, "ghostty-ok")
+	if err := os.WriteFile(okBin, []byte("#!/bin/sh\n[ \"$1\" = \"+ssh\" ] && [ \"$2\" = \"--help\" ]\n"), 0755); err != nil { //nolint:gosec // test executable
+		t.Fatal(err)
+	}
+	oldBin := filepath.Join(dir, "ghostty-old")
+	if err := os.WriteFile(oldBin, []byte("#!/bin/sh\nexit 1\n"), 0755); err != nil { //nolint:gosec // test executable
+		t.Fatal(err)
+	}
+
+	if !ghosttySupportsSSH(okBin) {
+		t.Error("expected ghosttySupportsSSH to return true for binary accepting +ssh --help")
+	}
+	if ghosttySupportsSSH(oldBin) {
+		t.Error("expected ghosttySupportsSSH to return false for binary rejecting +ssh --help")
+	}
+}
+
+func TestWithEnvVar(t *testing.T) {
+	orig := []string{"PATH=/usr/bin", "TERM=xterm-ghostty", "HOME=/tmp", "TERM=duplicate"}
+	got := withEnvVar(orig, "TERM", "xterm-256color")
+	want := []string{"PATH=/usr/bin", "TERM=xterm-256color", "HOME=/tmp"}
+	if !slices.Equal(got, want) {
+		t.Errorf("withEnvVar replace = %v, want %v", got, want)
+	}
+	if orig[1] != "TERM=xterm-ghostty" {
+		t.Errorf("withEnvVar mutated input slice: %v", orig)
+	}
+
+	appended := withEnvVar([]string{"PATH=/usr/bin"}, "TERM", "xterm-256color")
+	wantAppended := []string{"PATH=/usr/bin", "TERM=xterm-256color"}
+	if !slices.Equal(appended, wantAppended) {
+		t.Errorf("withEnvVar append = %v, want %v", appended, wantAppended)
 	}
 }
