@@ -7,7 +7,7 @@ require (
 	charm.land/bubbletea/v2 v2.4.2
 	charm.land/huh/v2 v2.0.3
 	charm.land/lipgloss/v2 v2.1.2
-	github.com/charmbracelet/x/ansi v0.12.3
+	github.com/charmbracelet/x/ansi v0.12.4
 	github.com/charmbracelet/x/term v0.2.2
 )
 
